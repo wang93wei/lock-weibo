@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微博批量锁脚本 (设为仅自己可见)
 // @namespace    https://github.com/wang93wei/lock-weibo
-// @version      0.8.7
+// @version      0.8.8
 // @description  在 weibo.com 登录态下按条件批量将自己的微博设为「仅自己可见」，并可选取消筛选范围内的快转。默认 dry-run 预览，二次确认后执行，可随时停止。
 // @author       AlanWang
 // @supportURL   https://github.com/wang93wei/lock-weibo/issues
@@ -171,10 +171,7 @@
     return match ? match[1] : null;
   }
 
-  /**
-   * Business target uid. Prefer the login config; retain the route fallback for
-   * existing action-time validation, but never use that fallback as ownership proof.
-   */
+  // URL 仅用于面板提示，预览和写入必须使用登录态 UID。
   function getUid() {
     return getLoginUid() ?? getProfileUid();
   }
@@ -270,8 +267,8 @@
    * order == numeric order when equal-length; length is the tiebreaker).
    */
   function cmpMid(a, b) {
-    a = String(a);
-    b = String(b);
+    a = String(a).replace(/^0+(?=\d)/, "");
+    b = String(b).replace(/^0+(?=\d)/, "");
     if (a.length !== b.length) return a.length - b.length;
     return a < b ? -1 : a > b ? 1 : 0;
   }
@@ -315,6 +312,13 @@
       String(ownerUid) !== String(uid) &&
       !blog.retweeted_status
     );
+  }
+
+  // 快转的展示微博可能相同，去重时按实际关系区分，缺关系 ID 的跳过项单独计数。
+  function previewKey(blog, uid) {
+    if (!isQuickRepost(blog, uid)) return statusId(blog);
+    const relation = String(blog.ori_mid ?? "").trim();
+    return relation ? `quick:${relation}` : `missing:${statusId(blog)}`;
   }
 
   /** Normalize one API item into the only action model consumed by UI/execution. */
@@ -655,9 +659,19 @@
     return data.data;
   }
 
+  // 等待限流期间也可能切换账号。每次写入前按登录态核对预览所属账号。
+  function checkWriteAccount(uid) {
+    if (!uid || getLoginUid() !== uid) {
+      const err = new Error("登录账号已变化或无法确认，请重新预览。");
+      err.code = "AUTH";
+      throw err;
+    }
+  }
+
   /** Set one weibo's visibility to "仅自己可见". */
-  async function modifyVisible(mid, signal) {
+  async function modifyVisible(mid, signal, uid) {
     await writeLimiter.acquire(signal); // 写操作独立桶
+    checkWriteAccount(uid);
     const body = new URLSearchParams({ ids: String(mid), visible: "1" });
     const res = await fetch("https://weibo.com/ajax/statuses/modifyVisible", {
       method: "POST",
@@ -678,8 +692,9 @@
   }
 
   /** Shared transport for both /destroy uses; callers own success semantics. */
-  async function requestDestroy(id, signal) {
+  async function requestDestroy(id, signal, uid) {
     await writeLimiter.acquire(signal); // 写操作独立桶（普通删除与取消快转共用）
+    checkWriteAccount(uid);
     const res = await fetch("https://weibo.com/ajax/statuses/destroy", {
       method: "POST",
       headers: apiHeaders(true, "application/json;charset=UTF-8"),
@@ -691,8 +706,8 @@
   }
 
   /** Cancel one quick-repost relation. `oriMid` is the relation id, not original mid. */
-  async function destroyQuickRepost(oriMid, signal) {
-    const { res, parsed } = await requestDestroy(oriMid, signal);
+  async function destroyQuickRepost(oriMid, signal, uid) {
+    const { res, parsed } = await requestDestroy(oriMid, signal, uid);
     if (!res.ok || !parsed.data || !(parsed.data.ok > 0)) {
       const err = mutationError("destroy quick repost", res, parsed);
       console.error("[wbl] 取消快转失败:", oriMid, err.message);
@@ -715,8 +730,8 @@
    *   absent entirely — 2xx without a business error means success).
    *   Not found: {"ok":0,"message":"该微博不存在","error_code":20101}.
    */
-  async function destroyStatus(id, signal) {
-    const { res, parsed } = await requestDestroy(id, signal);
+  async function destroyStatus(id, signal, uid) {
+    const { res, parsed } = await requestDestroy(id, signal, uid);
     if (!res.ok || (parsed.data && parsed.data.ok != null && !(parsed.data.ok > 0))) {
       const err = mutationError("destroy status", res, parsed);
       // 删除兜底的普通失败沿用上游策略：作为可恢复 API 错误指数退避；
@@ -850,7 +865,7 @@
       case "date":
         return (a.start || "") === (b.start || "") && (a.end || "") === (b.end || "");
       case "before":
-        return Number(a.months) === Number(b.months);
+        return Number(a.months) === Number(b.months) && a.cutoffDay === b.cutoffDay;
       case "mid":
         return (a.startMid || "") === (b.startMid || "") && (a.endMid || "") === (b.endMid || "");
       case "recent":
@@ -863,6 +878,38 @@
   // ===========================================================================
   // API executor (single source of truth for preview + run)
   // ===========================================================================
+
+  function markIncomplete(stats, page, reason) {
+    stats.incomplete = true;
+    stats.resumeMpage = page;
+    stats.incompleteReason = reason;
+  }
+
+  // 时间线主扫和补扫共用退避与中断规则，鉴权失败和手动停止交给面板处理。
+  async function readTimelinePage(params, { signal, onLog }, stats) {
+    const { page } = params;
+    for (let attempt = 1; attempt <= CONFIG.MAX_PAGE_RETRY; attempt++) {
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      try {
+        return await fetchBlogPage(params, signal);
+      } catch (err) {
+        if (err.name === "AbortError" || err.code === "AUTH") throw err;
+        if (err.code === "RISK" && attempt < CONFIG.MAX_PAGE_RETRY) {
+          const waitMs = pageRiskWaitMs(attempt);
+          onLog(
+            `mymblog 第 ${page} 页被限流，暂停 ${Math.round(waitMs / 1000)}s 后重试（${attempt}/${CONFIG.MAX_PAGE_RETRY}）...`,
+            "warn"
+          );
+          await sleep(waitMs, signal);
+          continue;
+        }
+        const reason = err.code === "RISK" ? "被限流" : "拉取失败";
+        markIncomplete(stats, page, `时间线第 ${page} 页${reason}`);
+        onLog(`${stats.incompleteReason}: ${err.message}，终止扫描。`, "error");
+        return null;
+      }
+    }
+  }
 
   /**
    * @param {object}   opts
@@ -885,10 +932,12 @@
       deleted: 0,
       scanned: 0,
       hits: [],
-      incomplete: false, // mymblog 页级 RISK 耗尽时置 true，保留部分预览 + 断点页码
+      incomplete: false,
+      incompleteReason: "",
       resumeMpage: null,
     };
     let privateSkipped = 0;
+    const seenMids = new Set();
     let page = 1;
     let sinceId = null;
 
@@ -900,45 +949,8 @@
     );
 
     while (page <= CONFIG.MAX_PAGES_FALLBACK) {
-      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-
-      // Fetch this page, retrying mymblog RISK with progressive backoff.
-      let pageData = null;
-      let pageRiskExhausted = false;
-      for (let attempt = 1; attempt <= CONFIG.MAX_PAGE_RETRY; attempt++) {
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-        try {
-          pageData = await fetchBlogPage({ uid, page, sinceId }, signal);
-          break;
-        } catch (err) {
-          if (err.name === "AbortError") throw err;
-          if (err.code === "AUTH") throw err; // stop everything on auth failure
-          if (err.code === "RISK" && attempt < CONFIG.MAX_PAGE_RETRY) {
-            const waitMs = pageRiskWaitMs(attempt);
-            onLog(
-              `第 ${page} 页被限流: ${err.message}，暂停 ${Math.round(waitMs / 1000)}s 后重试（${attempt}/${CONFIG.MAX_PAGE_RETRY}）...`,
-              "warn"
-            );
-            await sleep(waitMs, signal);
-            continue;
-          }
-          if (err.code === "RISK") pageRiskExhausted = true;
-          onLog(`第 ${page} 页拉取失败: ${err.message}，终止扫描。`, "error");
-          pageData = null;
-          break;
-        }
-      }
-      if (!pageData) {
-        if (pageRiskExhausted) {
-          stats.incomplete = true;
-          stats.resumeMpage = page;
-          onLog(
-            `⚠ 时间线扫描在第 ${page} 页被限流中断，已保留部分预览（${stats.hits.length} 条），稍后可重跑继续`,
-            "warn"
-          );
-        }
-        break;
-      }
+      const pageData = await readTimelinePage({ uid, page, sinceId }, opts, stats);
+      if (!pageData) break;
 
       const list = pageData.list || [];
       if (list.length === 0) {
@@ -946,26 +958,20 @@
         break;
       }
 
-      // Filter this page. For "recent N", take only what's still needed so the
-      // timeline stays contiguous across pages (no per-page slice that skips tails).
-      let matched = applyFilter(list, filterCfg);
-      if (filterCfg.type === "recent") {
-        const remaining = filterCfg.n - stats.hits.length;
-        if (remaining <= 0) break;
-        matched = matched.slice(0, remaining);
-        // Count only the prefix we actually walk — mymblog still returns ~20/page,
-        // but "已扫描" should not jump to 20 when the user only asked for N=10.
-        stats.scanned += matched.length;
-      } else {
-        stats.scanned += list.length;
-      }
-      onProgress({ ...stats });
-      await yieldToRender();
-
-      for (const blog of matched) {
-        await yieldToRender(); // let the browser paint log/counters
+      // 先去重再计入最近 N 条。仅在逐条处理时更新进度，停止时不计入未处理的页尾。
+      const matched = new Set(applyFilter(list, filterCfg));
+      for (const blog of list) {
+        if (filterCfg.type === "recent" && stats.hits.length >= filterCfg.n) break;
+        const key = previewKey(blog, uid);
+        if (seenMids.has(key)) continue;
+        seenMids.add(key);
+        if (!matched.has(blog)) {
+          stats.scanned++;
+          continue;
+        }
+        await yieldToRender();
         if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-
+        stats.scanned++;
         const preview = makePreviewItem(blog, uid, Boolean(filterCfg.cancelQuickReposts));
         const { mid, date: day } = preview;
         stats.hits.push(preview);
@@ -1011,8 +1017,8 @@
           if (signal.aborted) throw new DOMException("Aborted", "AbortError");
           try {
             onLog(`处理中 [${mid}] 尝试 ${attempt}/${CONFIG.MAX_RETRY}`, "info");
-            if (preview.action === "cancelQuickRepost") await destroyQuickRepost(preview.actionId, signal);
-            else await modifyVisible(preview.actionId, signal);
+            if (preview.action === "cancelQuickRepost") await destroyQuickRepost(preview.actionId, signal, uid);
+            else await modifyVisible(preview.actionId, signal, uid);
             stats.success++;
             preview.completed = true;
             if (preview.action === "cancelQuickRepost") {
@@ -1064,7 +1070,7 @@
               if (deletePerm) {
                 try {
                   onLog(`🗑 不支持变更，改删除 [${mid}] ...`, "warn");
-                  await destroyStatus(mid, signal);
+                  await destroyStatus(mid, signal, uid);
                   stats.deleted++;
                   const h = stats.hits.find((x) => x.mid === mid);
                   if (h) {
@@ -1099,6 +1105,8 @@
         await sleep(randomDelayMs(1.0), signal);
       }
 
+      if (matched.size < list.length) onProgress({ ...stats });
+
       // "最近 N 条": stop once we have N timeline items (private ones count toward N).
       if (filterCfg.type === "recent" && stats.hits.length >= filterCfg.n) {
         onLog(`已达「最近 ${filterCfg.n} 条」目标，停止扫描。`, "info");
@@ -1115,11 +1123,15 @@
       // already paces pagination.
     }
 
-    onLog(
-      `完成 — 成功 ${stats.success} · 已删 ${stats.deleted} · 跳过 ${stats.skipped} · 失败 ${stats.failed} · 待锁 ${countLockable(stats.hits)} · 待取消 ${countCancelable(stats.hits)}` +
-        (dryRun ? "（预览，未实际修改）" : ""),
-      "summary"
-    );
+    if (page > CONFIG.MAX_PAGES_FALLBACK) {
+      markIncomplete(stats, page, "时间线扫描已达到页数上限");
+    }
+    if (!dryRun) {
+      onLog(
+        `执行结束 — 成功 ${stats.success} · 已删 ${stats.deleted} · 跳过 ${stats.skipped} · 失败 ${stats.failed} · 待锁 ${countLockable(stats.hits)} · 待取消 ${countCancelable(stats.hits)}`,
+        "summary"
+      );
+    }
     return stats;
   }
 
@@ -1129,9 +1141,7 @@
    * requests than mymblog full-pagination + client-side filter.
    *
    * Stats/hits shape matches runApiMode so lockByIds reuses them unchanged.
-   * Always behaves as a dry-run collector (real locking is lockByIds's job);
-   * the `dryRun` flag only toggles the startup log line, kept for signature
-   * parity with runApiMode.
+   * Always behaves as a dry-run collector (real locking is lockByIds's job).
    *
    * Pagination (re-verified 2026-08-29 via live searchProfile):
    *   - `page` currently works but has drifted before. Fetch bounded page waves
@@ -1147,14 +1157,15 @@
    *     边界切开时，余下帖子能在下一段取回（seenMids 去重）。
    *   - `已扫描` counts unique mids only (not raw list.length across slices).
    *   - mymblog 兜底（2026-08-29 实测）：searchProfile 索引对深历史覆盖不全
-   *     （本账号 ~4821 条/2010-04 见底，服务端多索引不一致），游标走法没走到
-   *     starttime 就停（空段/无新 mid/游标停滞）时，自动切换 mymblog 全量时间线
+   *     （本账号 ~4821 条/2010-04 见底，服务端多索引不一致），索引扫描结束后，
+   *     即使遇到越界结果也要切换 mymblog 全量时间线
    *     （~20 条/页，page 可冷跳，空页 = 账号真正到底）补收窗口内剩余微博。
    *
    * @param {object} opts
    * @param {string}  opts.uid
    * @param {number}  [opts.starttime]  unix sec; omit = no lower bound
    * @param {number}  opts.endtime      unix sec
+   * @param {boolean} [opts.endExclusive] 时间预设严格排除截止日零点
    * @param {number}  opts.concurrency  page-wave size (1~3)
    * @param {function} opts.onLog
    * @param {function} opts.onProgress
@@ -1173,7 +1184,8 @@
       deleted: 0,
       scanned: 0,
       hits: [],
-      incomplete: false, // mymblog 补扫被限流中断时置 true，保留部分预览 + 断点页码
+      incomplete: false,
+      incompleteReason: "",
       resumeMpage: null,
     };
     let privateSkipped = 0;
@@ -1183,9 +1195,20 @@
     let fetchedPages = 0;
     let pageMode = "unknown"; // unknown | active | ignored (for this scan only)
     let probePageOneIds = null;
-    let coveredToStart = false; // 游标是否已越过 starttime（真覆盖完，无需兜底）
 
-    function collectPreview(blog) {
+    function postEpoch(blog) {
+      const date = parseWeiboDate(blog.created_at);
+      return date ? Math.floor(date.getTime() / 1000) : null;
+    }
+
+    // 搜索与时间线都按用户选择的原始区间复核，分页游标仅用于请求。
+    function collectPreview(blog, epoch) {
+      if (epoch == null || (starttime != null && epoch < starttime)) return false;
+      if (opts.endExclusive ? epoch >= endtime : epoch > endtime) return false;
+      const key = previewKey(blog, uid);
+      if (seenMids.has(key)) return false;
+      seenMids.add(key);
+      stats.scanned++;
       const preview = makePreviewItem(blog, uid, Boolean(cancelQuickReposts));
       const { mid, date: day } = preview;
       stats.hits.push(preview);
@@ -1208,6 +1231,7 @@
         onLog(`待锁 [${mid}] ${day} (${visibleText(blog)}) ${(blog.text_raw || "").slice(0, 20)}`, "hit");
       }
       onProgress({ ...stats });
+      return true;
     }
 
     onLog(
@@ -1286,7 +1310,7 @@
           for (const result of rejected) {
             const page = result.reason?.wblPage || "?";
             onLog(
-              `searchProfile 第 ${windowNo} 轮第 ${page} 页拉取失败: ${result.reason?.message || result.reason}，终止扫描。`,
+              `searchProfile 第 ${windowNo} 轮第 ${page} 页拉取失败: ${result.reason?.message || result.reason}，改用时间线补扫。`,
               "error"
             );
           }
@@ -1326,8 +1350,7 @@
           for (const blog of result.data.list || []) {
             waveRawCount++;
             windowHadRawItems = true;
-            const t = parseWeiboDate(blog.created_at);
-            const epoch = t ? Math.floor(t.getTime() / 1000) : null;
+            const epoch = postEpoch(blog);
             if (epoch != null && (windowOldestEpoch == null || epoch < windowOldestEpoch)) {
               windowOldestEpoch = epoch;
             }
@@ -1347,14 +1370,10 @@
             await yieldToRender();
             if (signal.aborted) throw new DOMException("Aborted", "AbortError");
 
-            const mid = statusId(blog);
-            if (seenMids.has(mid)) continue;
-            seenMids.add(mid);
-            waveNewCount++;
-            windowNewCount++;
-            stats.scanned++; // unique mids only — do not count boundary re-fetches
-
-            collectPreview(blog);
+            if (collectPreview(blog, postEpoch(blog))) {
+              waveNewCount++;
+              windowNewCount++;
+            }
           }
         }
 
@@ -1369,7 +1388,7 @@
         break;
       }
       if (windowNewCount === 0) {
-        onLog(`searchProfile 本轮无新微博（已全部覆盖），结束时间索引扫描。`, "info");
+        onLog("searchProfile 本轮无新增命中，结束时间索引扫描。", "info");
         break;
       }
       if (windowOldestEpoch == null) {
@@ -1388,107 +1407,48 @@
         break;
       }
       if (starttime != null && nextEnd < starttime) {
-        // nextEnd == starttime 时继续走：起点秒上的同秒组可能被分页边界切开，
-        // 下一段（endtime=starttime）要把余下帖子取回后才由无新 mid 终止。
-        onLog(`时间游标已低于起始时间，结束扫描。`, "info");
-        coveredToStart = true;
+        // 越界结果不能证明搜索已覆盖整个日期范围，仍由时间线补扫。
+        onLog("搜索结果早于起始时间，转入时间线补扫。", "warn");
         break;
       }
       curEnd = nextEnd;
     }
 
-    if (!searchFailed && fetchedPages >= CONFIG.MAX_PAGES_FALLBACK && !coveredToStart) {
+    if (!searchFailed && fetchedPages >= CONFIG.MAX_PAGES_FALLBACK) {
       onLog(`searchProfile 已达到 ${CONFIG.MAX_PAGES_FALLBACK} 页安全上限，转入兜底扫描。`, "warn");
     }
 
-    // —— mymblog 兜底（2026-08-29 实测）：searchProfile 索引对深历史覆盖不全 ——
-    // 本账号游标走法只收到 ~4821 条、在 ~2010-04 见底（其 total 也只报 ~4800，
-    // 与 mymblog total ≈8270 差 ~3400 条；同窗口偶发又能查到老帖 = 多索引不一致）。
-    // 游标走法没走到 starttime 就停（空段 / 无新 mid / 游标停滞）时，切 mymblog
-    // 全量时间线补收：~20 条/页、page 可冷跳（实测深页直接可用）、空页 = 真到底。
-    // 估算起点页 = 已收集唯一数 ÷ 20 再往前留 30 页裕量，覆盖两边排序错位；
-    // 已收过的靠 seenMids 去重，重复页只是少量额外请求，正确性优先。
-    if (!coveredToStart) {
-      onLog(`searchProfile 索引疑似见底，切换 mymblog 全量时间线补扫更早微博...`, "info");
-      let mpage = Math.max(1, Math.floor(stats.scanned / 20) - 30);
-      for (; mpage < CONFIG.MAX_PAGES_FALLBACK; mpage++) {
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-        let mData = null;
-        let mRiskExhausted = false;
-        for (let attempt = 1; attempt <= CONFIG.MAX_PAGE_RETRY; attempt++) {
-          if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-          try {
-            // 不带 since_id 的 page 冷跳（2026-08-29 实测深页可用）
-            // 限流桶 + 页间隙在 fetchBlogPage 内（mymblog 严格桶）。
-            mData = await fetchBlogPage({ uid, page: mpage }, signal);
-            break;
-          } catch (err) {
-            if (err.name === "AbortError") throw err;
-            if (err.code === "AUTH") throw err;
-            if (err.code === "RISK" && attempt < CONFIG.MAX_PAGE_RETRY) {
-              const waitMs = pageRiskWaitMs(attempt);
-              onLog(
-                `mymblog 第 ${mpage} 页被限流，暂停 ${Math.round(waitMs / 1000)}s 后重试（${attempt}/${CONFIG.MAX_PAGE_RETRY}）...`,
-                "warn"
-              );
-              await sleep(waitMs, signal);
-              continue;
-            }
-            if (err.code === "RISK") mRiskExhausted = true;
-            onLog(`mymblog 第 ${mpage} 页拉取失败: ${err.message}，结束补扫。`, "error");
-            mData = null;
-            break;
-          }
-        }
-        if (!mData) {
-          if (mRiskExhausted) {
-            stats.incomplete = true;
-            stats.resumeMpage = mpage;
-            onLog(
-              `⚠ 补扫在第 ${mpage} 页被限流中断，已保留部分预览（${stats.hits.length} 条），稍后可重跑继续`,
-              "warn"
-            );
-          }
-          break;
-        }
-        const mList = mData.list || [];
-        if (mList.length === 0) {
-          onLog(`mymblog 空页，全量时间线已到账号最早，扫描结束。`, "info");
-          break;
-        }
-        await yieldToRender();
-        // 日期范围模式：本页最新一条已早于 starttime → 已越出窗口下界，补扫完成
-        if (starttime != null) {
-          const firstT = parseWeiboDate(mList[0].created_at);
-          if (firstT && Math.floor(firstT.getTime() / 1000) < starttime) {
-            onLog(`mymblog 已越过起始时间，补扫结束。`, "info");
-            break;
-          }
-        }
-        for (const blog of mList) {
-          await yieldToRender();
-          if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-          const mid = statusId(blog);
-          if (seenMids.has(mid)) continue;
-          const t = parseWeiboDate(blog.created_at);
-          const epoch = t ? Math.floor(t.getTime() / 1000) : null;
-          // 只收窗口内：epoch <= endtime（before 模式 endtime=截止日 00:00:00，
-          // 恰好实现「严格早于截止日」）；有 starttime 时再卡下界。
-          if (epoch == null || epoch > endtime) continue;
-          if (starttime != null && epoch < starttime) continue;
-          seenMids.add(mid);
-          stats.scanned++;
-          collectPreview(blog);
-        }
-        if (mpage % 25 === 0) onLog(`mymblog 补扫进行中：第 ${mpage} 页，已扫描 ${stats.scanned}`, "muted");
+    // 搜索索引可能漏掉深历史。正常时按每页约 20 条估算起点，向前多扫 30 页。
+    // 搜索请求失败时从第一页补扫，避免跳过失败波次中的微博。
+    onLog("切换 mymblog 时间线补扫，已命中的微博会自动去重。", "info");
+    let mpage = searchFailed ? 1 : Math.max(1, Math.floor(stats.scanned / CONFIG.PAGE_SIZE) - 30);
+    for (; mpage <= CONFIG.MAX_PAGES_FALLBACK; mpage++) {
+      const mData = await readTimelinePage({ uid, page: mpage }, opts, stats);
+      if (!mData) break;
+      const mList = mData.list;
+      if (mList.length === 0) {
+        onLog("mymblog 空页，全量时间线已到账号最早，扫描结束。", "info");
+        break;
       }
-    }
 
-    onLog(
-      `完成 — 成功 ${stats.success} · 跳过 ${stats.skipped} · 失败 ${stats.failed} · 待锁 ${countLockable(stats.hits)} · 待取消 ${countCancelable(stats.hits)}` +
-        "（预览，未实际修改）",
-      "summary"
-    );
+      // 置顶微博可能早于同页其他微博，只有整页都早于下界时才结束。
+      let allBeforeStart = starttime != null;
+      for (const blog of mList) {
+        await yieldToRender();
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        const epoch = postEpoch(blog);
+        if (epoch == null || epoch >= starttime) allBeforeStart = false;
+        collectPreview(blog, epoch);
+      }
+      if (allBeforeStart) {
+        onLog("mymblog 已越过起始时间，补扫结束。", "info");
+        break;
+      }
+      if (mpage % 25 === 0) onLog(`mymblog 补扫进行中：第 ${mpage} 页，已扫描 ${stats.scanned}`, "muted");
+    }
+    if (mpage > CONFIG.MAX_PAGES_FALLBACK) {
+      markIncomplete(stats, mpage, "时间线补扫已达到页数上限");
+    }
     return stats;
   }
 
@@ -1553,7 +1513,7 @@
    *
    * @param {Array<{mid:string, actionId:string, action:string, completed:boolean, date?:string}>} hits
    */
-  async function lockByIds(hits, { onLog, onProgress, signal, deletePerm, concurrency }) {
+  async function lockByIds(hits, { uid, onLog, onProgress, signal, deletePerm, concurrency }) {
     const stats = {
       success: 0,
       lockedSuccess: 0,
@@ -1592,8 +1552,8 @@
         if (signal.aborted) throw new DOMException("Aborted", "AbortError");
         try {
           onLog(`${verb}处理中 [${mid}] 尝试 ${attempt}/${CONFIG.MAX_RETRY}`, "info");
-          if (action === "lock") await modifyVisible(actionId, signal);
-          else await destroyQuickRepost(actionId, signal);
+          if (action === "lock") await modifyVisible(actionId, signal, uid);
+          else await destroyQuickRepost(actionId, signal, uid);
 
           stats.success++;
           item.completed = true;
@@ -1626,7 +1586,7 @@
               for (let deleteAttempt = 1; deleteAttempt <= CONFIG.MAX_RETRY; deleteAttempt++) {
                 try {
                   onLog(`🗑 不支持变更，改删除 [${mid}] 尝试 ${deleteAttempt}/${CONFIG.MAX_RETRY} ...`, "warn");
-                  await destroyStatus(actionId, signal);
+                  await destroyStatus(actionId, signal, uid);
                   stats.deleted++;
                   item.isPrivate = true;
                   item.completed = true;
@@ -1730,7 +1690,7 @@
     const state = {
       mode: "idle", // idle | previewing | running
       abortCtrl: null,
-      lastPreview: null, // { hits, filterCfg, at, incomplete }
+      lastPreview: null, // { uid, hits, filterCfg, at, incomplete }
     };
 
     const $ = (sel) => root.querySelector(sel);
@@ -1781,7 +1741,13 @@
       return uid;
     }
     refreshUidHint({ quiet: true });
-    host.addEventListener("wbl:routechange", () => refreshUidHint());
+    host.addEventListener("wbl:routechange", () => {
+      refreshUidHint();
+      if (state.lastPreview && state.lastPreview.uid !== getLoginUid()) {
+        clearPreview();
+        log("登录账号已变化，请重新预览。", "warn");
+      }
+    });
 
     // filter switching
     function currentFilterCfg() {
@@ -1800,6 +1766,7 @@
           type: "before",
           cancelQuickReposts,
           months: parseInt($("#wbl-before-months").value, 10) || 1,
+          cutoffDay: refreshBeforeCutoff(),
         };
       }
       if (type === "mid") {
@@ -1813,7 +1780,7 @@
       return {
         type: "recent",
         cancelQuickReposts,
-        n: Math.max(1, parseInt($("#wbl-recent-n").value, 10) || 10),
+        n: $("#wbl-recent-n").valueAsNumber,
       };
     }
     function syncFilterPanels() {
@@ -1830,8 +1797,9 @@
     const beforeMonthsEl = $("#wbl-before-months");
     function refreshBeforeCutoff() {
       const m = parseInt(beforeMonthsEl.value, 10) || 1;
-      // Strictly older than cutoff day (endtime = cutoff 00:00:00); not "及更早".
-      beforeCutoffEl.textContent = `（锁定早于 ${cutoffDayMonthsAgo(m)} 的微博）`;
+      const day = cutoffDayMonthsAgo(m);
+      beforeCutoffEl.textContent = `（锁定早于 ${day} 的微博）`;
+      return day;
     }
     beforeMonthsEl.addEventListener("change", refreshBeforeCutoff);
     refreshBeforeCutoff();
@@ -1904,8 +1872,10 @@
     }
 
     function validateCfg(cfg, uid) {
-      if (!uid) return "未识别 UID，请确认已登录 weibo.com（或打开 /u/<你的uid> 后再试）。";
+      if (!uid || uid !== getProfileUid()) return "请确认已登录微博，并打开自己的个人主页。";
       if (!getXsrfToken()) return "读取不到 XSRF-TOKEN，请确认已登录 weibo.com。";
+      if (cfg.type === "recent" && (!Number.isSafeInteger(cfg.n) || cfg.n < 1))
+        return "最近 N 条的数量必须是正整数。";
       if (cfg.type === "date") {
         const dRe = /^\d{4}-\d{2}-\d{2}$/;
         if (!cfg.start && !cfg.end) return "请至少填写起始或结束日期。";
@@ -1928,15 +1898,20 @@
     }
 
     // --- actions ---
-    function savePreview(stats, cfg, stopped) {
+    function savePreview(stats, cfg, uid, stopped) {
+      if (uid !== getLoginUid()) {
+        clearPreview();
+        log("预览期间登录账号已变化，请重新预览。", "warn");
+        return;
+      }
       const { hits } = stats;
       const incomplete = stopped || stats.incomplete;
-      state.lastPreview = { hits, filterCfg: cfg, at: Date.now(), incomplete };
+      state.lastPreview = { uid, hits, filterCfg: cfg, at: Date.now(), incomplete };
       const lockable = countLockable(hits);
       const cancelable = countCancelable(hits);
       let status = "预览完成";
       if (stopped) status = "预览已停止，已保留部分预览";
-      else if (stats.incomplete) status = `第 ${stats.resumeMpage} 页被限流，已保留部分预览`;
+      else if (stats.incomplete) status = `${stats.incompleteReason}，已保留部分预览`;
       log(
         `${status} — 扫描 ${stats.scanned} · 待锁 ${lockable} · 待取消 ${cancelable} · 跳过 ${stats.skipped}`,
         incomplete ? "warn" : "summary"
@@ -1949,7 +1924,8 @@
     }
 
     async function doPreview() {
-      const uid = refreshUidHint();
+      refreshUidHint();
+      const uid = getLoginUid();
       const cfg = currentFilterCfg();
       const err = validateCfg(cfg, uid);
       if (err) {
@@ -1988,7 +1964,7 @@
                 starttime: cfg.start ? dateStrToEpochSec(cfg.start, false) : undefined,
                 endtime: cfg.end ? dateStrToEpochSec(cfg.end, true) : nowEpochSec(),
               }
-            : { endtime: dateStrToEpochSec(cutoffDayMonthsAgo(cfg.months), false) };
+            : { endtime: dateStrToEpochSec(cfg.cutoffDay, false), endExclusive: true };
           stats = await runApiModeSearchProfile({
             ...scanOptions,
             ...timeRange,
@@ -2004,10 +1980,10 @@
             dryRun: true,
           });
         }
-        savePreview(stats, cfg, false);
+        savePreview(stats, cfg, uid, false);
       } catch (e) {
         if (e.name === "AbortError" && signal.aborted) {
-          if (progress?.hits.length) savePreview(progress, cfg, true);
+          if (progress?.hits.length) savePreview(progress, cfg, uid, true);
           else log("预览已停止，尚未命中微博。", "warn");
         } else if (e.code === "AUTH") log(`鉴权错误: ${e.message}（请重新登录）`, "error");
         else log(`预览出错: ${e.message}`, "error");
@@ -2018,9 +1994,15 @@
     }
 
     async function doRun() {
-      refreshUidHint(); // keep hint fresh; locking uses mids from lastPreview
+      refreshUidHint();
+      const uid = getLoginUid();
+      if (state.lastPreview && state.lastPreview.uid !== uid) {
+        clearPreview();
+        log("登录账号已变化或无法确认，请重新预览。", "warn");
+        return;
+      }
       const cfg = currentFilterCfg();
-      const err = validateCfg(cfg, getUid());
+      const err = validateCfg(cfg, uid);
       if (err) {
         log(err, "error");
         return;
@@ -2045,14 +2027,14 @@
       const ageMin = Math.round((Date.now() - state.lastPreview.at) / 60000);
       const deletePerm = $("#wbl-delete-perm").checked;
       const ok = confirm(
-        (state.lastPreview.incomplete ? "本次仅处理部分预览中已命中的微博，未扫描的微博不会处理。\n\n" : "") +
-        `本次将分两步执行：\n` +
+        (state.lastPreview.incomplete ? "扫描未完成，本次仅处理部分预览中已命中的微博。\n\n" : "") +
+          `本次将分两步执行：\n` +
           `1. 将锁定 ${toLock} 条微博（设为「仅自己可见」，可恢复）；\n` +
           `2. 将取消快转 ${toCancel} 条（移除转发关系）；\n` +
           `3. 跳过 ${skipped} 条。\n` +
           (deletePerm ? `\n⚠ 已开启删除兜底：无法改为仅自己可见的微博将被【直接删除，不可恢复】\n` : "") +
           (toCancel > 0 ? `\n停止操作不会回滚已经取消的快转。\n` : "") +
-          (ageMin > 0 ? `（依据 ${ageMin} 分钟前的预览数据，如期间手动改动过，执行时会自动跳过/失败）\n` : "") +
+          (ageMin > 0 ? `（依据 ${ageMin} 分钟前的预览数据，如期间手动改动过，请取消并重新预览）\n` : "") +
           `\n确认执行？`
       );
       if (!ok) {
@@ -2068,6 +2050,7 @@
       try {
         logRumSuppressionNotice(log, releaseRumSuppression);
         await lockByIds(hits, {
+          uid,
           onLog: log,
           onProgress: setCounts,
           signal: state.abortCtrl.signal,
@@ -2214,7 +2197,7 @@
     return `
     <div class="wbl-panel">
       <div class="wbl-header" id="wbl-header">
-        <span class="wbl-title">微博批量锁 <small>v0.8.7</small></span>
+        <span class="wbl-title">微博批量锁 <small>v0.8.8</small></span>
         <button class="wbl-min" id="wbl-min" title="收起/展开">—</button>
       </div>
       <div class="wbl-body" id="wbl-body">
