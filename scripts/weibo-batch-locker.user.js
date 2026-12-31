@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微博批量锁脚本 (设为仅自己可见)
 // @namespace    https://github.com/wang93wei/lock-weibo
-// @version      0.8.6
+// @version      0.8.7
 // @description  在 weibo.com 登录态下按条件批量将自己的微博设为「仅自己可见」，并可选取消筛选范围内的快转。默认 dry-run 预览，二次确认后执行，可随时停止。
 // @author       AlanWang
 // @supportURL   https://github.com/wang93wei/lock-weibo/issues
@@ -963,8 +963,8 @@
       await yieldToRender();
 
       for (const blog of matched) {
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
         await yieldToRender(); // let the browser paint log/counters
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
 
         const preview = makePreviewItem(blog, uid, Boolean(filterCfg.cancelQuickReposts));
         const { mid, date: day } = preview;
@@ -1344,8 +1344,8 @@
         await yieldToRender();
         for (const result of consumableResults) {
           for (const blog of result.data.list || []) {
-            if (signal.aborted) throw new DOMException("Aborted", "AbortError");
             await yieldToRender();
+            if (signal.aborted) throw new DOMException("Aborted", "AbortError");
 
             const mid = statusId(blog);
             if (seenMids.has(mid)) continue;
@@ -1466,8 +1466,8 @@
           }
         }
         for (const blog of mList) {
-          if (signal.aborted) throw new DOMException("Aborted", "AbortError");
           await yieldToRender();
+          if (signal.aborted) throw new DOMException("Aborted", "AbortError");
           const mid = statusId(blog);
           if (seenMids.has(mid)) continue;
           const t = parseWeiboDate(blog.created_at);
@@ -1730,7 +1730,7 @@
     const state = {
       mode: "idle", // idle | previewing | running
       abortCtrl: null,
-      lastPreview: null, // { hits, filterCfg, at } from the most recent dry-run
+      lastPreview: null, // { hits, filterCfg, at, incomplete }
     };
 
     const $ = (sel) => root.querySelector(sel);
@@ -1898,11 +1898,17 @@
       root.querySelectorAll("input, select").forEach((i) => (i.disabled = busy));
     }
 
+    function clearPreview() {
+      state.lastPreview = null;
+      setCounts({ success: 0, deleted: 0, skipped: 0, failed: 0, scanned: 0, hits: [] });
+    }
+
     function validateCfg(cfg, uid) {
       if (!uid) return "未识别 UID，请确认已登录 weibo.com（或打开 /u/<你的uid> 后再试）。";
       if (!getXsrfToken()) return "读取不到 XSRF-TOKEN，请确认已登录 weibo.com。";
       if (cfg.type === "date") {
         const dRe = /^\d{4}-\d{2}-\d{2}$/;
+        if (!cfg.start && !cfg.end) return "请至少填写起始或结束日期。";
         if (cfg.start && !dRe.test(cfg.start)) return "起始日期格式应为 YYYY-MM-DD";
         if (cfg.end && !dRe.test(cfg.end)) return "结束日期格式应为 YYYY-MM-DD";
         if (cfg.start && cfg.end && cfg.start > cfg.end) return "起始日期不能晚于结束日期";
@@ -1922,6 +1928,26 @@
     }
 
     // --- actions ---
+    function savePreview(stats, cfg, stopped) {
+      const { hits } = stats;
+      const incomplete = stopped || stats.incomplete;
+      state.lastPreview = { hits, filterCfg: cfg, at: Date.now(), incomplete };
+      const lockable = countLockable(hits);
+      const cancelable = countCancelable(hits);
+      let status = "预览完成";
+      if (stopped) status = "预览已停止，已保留部分预览";
+      else if (stats.incomplete) status = `第 ${stats.resumeMpage} 页被限流，已保留部分预览`;
+      log(
+        `${status} — 扫描 ${stats.scanned} · 待锁 ${lockable} · 待取消 ${cancelable} · 跳过 ${stats.skipped}`,
+        incomplete ? "warn" : "summary"
+      );
+      if (lockable > 0 || cancelable > 0) {
+        log(`点「执行」将锁定 ${lockable} 条、取消快转 ${cancelable} 条（跳过项不会发送请求）`, "info");
+      } else {
+        log("没有需要锁定或取消快转的项目。", "info");
+      }
+    }
+
     async function doPreview() {
       const uid = refreshUidHint();
       const cfg = currentFilterCfg();
@@ -1931,8 +1957,21 @@
         return;
       }
       const runtimeCfg = readRuntimeCfg();
+      clearPreview();
       setMode("previewing");
       state.abortCtrl = new AbortController();
+      const { signal } = state.abortCtrl;
+      // 扫描被手动中止时没有返回值，保留本轮最后一次更新面板的进度。
+      let progress = null;
+      const scanOptions = {
+        uid,
+        signal,
+        onLog: log,
+        onProgress(stats) {
+          progress = stats;
+          setCounts(stats);
+        },
+      };
       log("— 预览开始 —", "info");
       logRuntimeCfg(runtimeCfg);
       const releaseRumSuppression = beginRumSuppression();
@@ -1944,71 +1983,33 @@
         if (cfg.type === "date" || cfg.type === "before") {
           // Time-range filters: let the server do the date filtering via
           // searchProfile instead of pulling the whole timeline.
-          let spOpts;
-          if (cfg.type === "date") {
-            if (!cfg.start && !cfg.end) {
-              log("请至少填写起始或结束日期。", "error");
-              setMode("idle");
-              return;
-            }
-            spOpts = {
-              uid,
-              cancelQuickReposts: cfg.cancelQuickReposts,
-              starttime: cfg.start ? dateStrToEpochSec(cfg.start, false) : undefined,
-              endtime: cfg.end ? dateStrToEpochSec(cfg.end, true) : nowEpochSec(),
-              onLog: log,
-              onProgress: setCounts,
-              signal: state.abortCtrl.signal,
-              concurrency: runtimeCfg.concurrency,
-            };
-          } else {
-            // "时间预设 N 个月前": lock everything strictly older than cutoff.
-            const cutoffDay = cutoffDayMonthsAgo(Number(cfg.months));
-            spOpts = {
-              uid,
-              cancelQuickReposts: cfg.cancelQuickReposts,
-              starttime: undefined, // no lower bound
-              endtime: dateStrToEpochSec(cutoffDay, false),
-              onLog: log,
-              onProgress: setCounts,
-              signal: state.abortCtrl.signal,
-              concurrency: runtimeCfg.concurrency,
-            };
-          }
-          stats = await runApiModeSearchProfile(spOpts);
+          const timeRange = cfg.type === "date"
+            ? {
+                starttime: cfg.start ? dateStrToEpochSec(cfg.start, false) : undefined,
+                endtime: cfg.end ? dateStrToEpochSec(cfg.end, true) : nowEpochSec(),
+              }
+            : { endtime: dateStrToEpochSec(cutoffDayMonthsAgo(cfg.months), false) };
+          stats = await runApiModeSearchProfile({
+            ...scanOptions,
+            ...timeRange,
+            cancelQuickReposts: cfg.cancelQuickReposts,
+            concurrency: runtimeCfg.concurrency,
+          });
         } else {
           // "recent N" / "mid 范围": no server-side equivalent, fall back to
           // full mymblog pagination + client-side filter.
           stats = await runApiMode({
-            uid,
+            ...scanOptions,
             filterCfg: cfg,
             dryRun: true,
-            onLog: log,
-            onProgress: setCounts,
-            signal: state.abortCtrl.signal,
           });
         }
-        state.lastPreview = { hits: stats.hits, filterCfg: cfg, at: Date.now() };
-        if (stats.incomplete) {
-          log(
-            `⚠ 扫描在第 ${stats.resumeMpage} 页被限流中断，已保留部分预览（${stats.hits.length} 条），稍后可重跑继续`,
-            "warn"
-          );
-        }
-        const lockable = countLockable(stats.hits);
-        const cancelable = countCancelable(stats.hits);
-        log(
-          `预览完成 — 扫描 ${stats.scanned} · 待锁 ${lockable} · 待取消 ${cancelable} · 跳过 ${stats.skipped}`,
-          "summary"
-        );
-        if (lockable > 0 || cancelable > 0) {
-          log(`点「执行」将锁定 ${lockable} 条、取消快转 ${cancelable} 条（跳过项不会发送请求）`, "info");
-        } else {
-          log(`没有需要锁定或取消快转的项目。`, "info");
-        }
+        savePreview(stats, cfg, false);
       } catch (e) {
-        if (e.name === "AbortError") log("预览已停止", "warn");
-        else if (e.code === "AUTH") log(`鉴权错误: ${e.message}（请重新登录）`, "error");
+        if (e.name === "AbortError" && signal.aborted) {
+          if (progress?.hits.length) savePreview(progress, cfg, true);
+          else log("预览已停止，尚未命中微博。", "warn");
+        } else if (e.code === "AUTH") log(`鉴权错误: ${e.message}（请重新登录）`, "error");
         else log(`预览出错: ${e.message}`, "error");
       } finally {
         releaseRumSuppression();
@@ -2044,6 +2045,7 @@
       const ageMin = Math.round((Date.now() - state.lastPreview.at) / 60000);
       const deletePerm = $("#wbl-delete-perm").checked;
       const ok = confirm(
+        (state.lastPreview.incomplete ? "本次仅处理部分预览中已命中的微博，未扫描的微博不会处理。\n\n" : "") +
         `本次将分两步执行：\n` +
           `1. 将锁定 ${toLock} 条微博（设为「仅自己可见」，可恢复）；\n` +
           `2. 将取消快转 ${toCancel} 条（移除转发关系）；\n` +
@@ -2094,8 +2096,7 @@
     els.stopBtn.addEventListener("click", doStop);
     els.clearBtn.addEventListener("click", () => {
       els.log.innerHTML = "";
-      setCounts({ success: 0, deleted: 0, skipped: 0, failed: 0, scanned: 0, hits: [] });
-      state.lastPreview = null; // drop cached mids so「执行」不能用旧预览
+      clearPreview();
       log("已清空日志与预览缓存，请重新预览后再执行。", "info");
     });
 
@@ -2213,7 +2214,7 @@
     return `
     <div class="wbl-panel">
       <div class="wbl-header" id="wbl-header">
-        <span class="wbl-title">微博批量锁 <small>v0.8.6</small></span>
+        <span class="wbl-title">微博批量锁 <small>v0.8.7</small></span>
         <button class="wbl-min" id="wbl-min" title="收起/展开">—</button>
       </div>
       <div class="wbl-body" id="wbl-body">
