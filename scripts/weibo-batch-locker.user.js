@@ -16,7 +16,7 @@
 
 /*
  * Interface contracts (verified first-hand 2026-07-27 / 2026-08-29, see
- * .trellis/tasks/archive/2026-07/07-27-weibo-batch-locker/research/weibo-api-notes.md):
+ * docs/weibo-api-notes.md):
  *
  *   List:  GET /ajax/statuses/mymblog?uid=&page=&feature=0[&since_id=]
  *          -> { ok:1, data:{ list:[{id, mid, visible:{type,list_id}, created_at, text_raw}], total, since_id } }

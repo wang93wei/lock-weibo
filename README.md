@@ -71,13 +71,13 @@
 | 删除兜底（可选、不可逆） | `POST /ajax/statuses/destroy`，JSON body `{"id":"<idstr>"}` |
 | 取消快转（可选） | `POST /ajax/statuses/destroy`，JSON body `{"id":"<ori_mid>"}` |
 
-仅自己可见对应 `visible.type=1`。普通微博按 `idstr ?? id ?? mid` 选择 ID，早期微博的 `idstr` 与 `mid` 可能不同。若选中的 ID 是超出安全整数范围的数值，脚本会跳过该条。快转按 `ori_mid` 去重和取消。详见 [接口核验记录](./.trellis/tasks/archive/2026-07/07-27-weibo-batch-locker/research/weibo-api-notes.md)。
+仅自己可见对应 `visible.type=1`。普通微博按 `idstr ?? id ?? mid` 选择 ID，早期微博的 `idstr` 与 `mid` 可能不同。若选中的 ID 是超出安全整数范围的数值，脚本会跳过该条。快转按 `ori_mid` 去重和取消。详见 [接口核验记录](./docs/weibo-api-notes.md)。
 
 ## 项目结构
 
 ```
 scripts/weibo-batch-locker.user.js   # 脚本本体（自包含，无外部依赖）
-.trellis/                            # Trellis 任务管理（规划产物、接口核验记录、spec）
+docs/                                # 接口核验记录和开发规范
 ```
 
 ## 限制
