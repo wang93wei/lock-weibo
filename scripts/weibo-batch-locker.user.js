@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微博批量锁脚本 (设为仅自己可见)
 // @namespace    https://github.com/wang93wei/lock-weibo
-// @version      0.8.8
+// @version      0.8.9
 // @description  在 weibo.com 登录态下按条件批量将自己的微博设为「仅自己可见」，并可选取消筛选范围内的快转。默认 dry-run 预览，二次确认后执行，可随时停止。
 // @author       AlanWang
 // @supportURL   https://github.com/wang93wei/lock-weibo/issues
@@ -28,7 +28,7 @@
  *
  *   Delete: POST /ajax/statuses/destroy   (IRREVERSIBLE — opt-in fallback only)
  *          Body: JSON {"id":"<idstr>"}  ⚠️ JSON ONLY (form-encoded is gateway-400'd)
- *          -> HTTP 200 + deleted status object (`ok` may be absent; 2xx = success)
+ *          -> HTTP 200 + positive ok or matching deleted status object
  *          Posts that modifyVisible PERM-rejects (暂不支持变更可见范围) ARE
  *          deletable (verified 2026-08-29, API notes §8).
  *
@@ -40,9 +40,9 @@
  *     0=公开 1=仅自己可见 6=好友圈(list) 9=受限 10=粉丝 3=付费会员
  *     Only "仅自己可见" (1) is used here.
  *
-  *   ⚠️ Identity: idstr is canonical EVERYWHERE (dedup, filters, modifyVisible,
-  *      destroy). 2010-era posts have id ≠ mid (idstr "<10位idstr已脱敏>" vs mid
-  *      "<17位mid已脱敏>"); the mutating APIs take the idstr. Modern posts
+ *   Identity: idstr is canonical for ordinary posts. Quick reposts use ori_mid.
+ *      2010-era posts have id ≠ mid (idstr "<10位idstr已脱敏>" vs mid
+ *      "<17位mid已脱敏>"); the mutating APIs take the idstr. Modern posts
  *      have id == idstr == mid, so only old-post behavior changes.
  */
 
@@ -53,7 +53,6 @@
   // Config
   // ===========================================================================
   const CONFIG = {
-    PAGE_SIZE: 20, // mymblog returns ~20 per page
     CONCURRENCY: 3, // searchProfile page waves + lock worker pool (UI: 1~3)
     SEARCH_PAGES_PER_WINDOW: 30, // searchProfile pages per endtime window
     // Per-endpoint sliding-window buckets (10s window each,互不挤占).
@@ -159,9 +158,8 @@
     if (!cfg) return null;
     const candidates = [cfg.uid, cfg.user?.idstr, cfg.user?.id];
     for (const candidate of candidates) {
-      if (candidate != null && /^[1-9]\d*$/.test(String(candidate))) {
-        return String(candidate);
-      }
+      const uid = exactId(candidate);
+      if (uid) return uid;
     }
     return null;
   }
@@ -273,15 +271,22 @@
     return a < b ? -1 : a > b ? 1 : 0;
   }
 
+  // JSON 数字一旦丢失精度就无法还原。旧微博的 mid 也可能与 id 不同。
+  function exactId(value) {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
+    if (typeof value === "string" && /^[1-9]\d*$/.test(value)) return value;
+    return "";
+  }
+
   /**
-   * Canonical weibo id (idstr) used for ALL operations (modifyVisible/destroy),
+   * Canonical weibo id (idstr) used for ordinary posts (modifyVisible/destroy),
    * dedup and filters. ⚠️ For 2010-era posts id ≠ mid (verified 2026-08-29:
    * idstr "<10位idstr已脱敏>" vs mid "<17位mid已脱敏>") and the mutating APIs take
    * the idstr. Modern posts have id == idstr == mid, so only old-post behavior
    * changes.
    */
   function statusId(blog) {
-    return String((blog && (blog.idstr ?? blog.id ?? blog.mid)) ?? "");
+    return exactId(blog?.idstr ?? blog?.id ?? blog?.mid);
   }
 
   /** True if the weibo is already "仅自己可见". Always returns a boolean.
@@ -317,8 +322,9 @@
   // 快转的展示微博可能相同，去重时按实际关系区分，缺关系 ID 的跳过项单独计数。
   function previewKey(blog, uid) {
     if (!isQuickRepost(blog, uid)) return statusId(blog);
-    const relation = String(blog.ori_mid ?? "").trim();
-    return relation ? `quick:${relation}` : `missing:${statusId(blog)}`;
+    const relation = exactId(blog.ori_mid);
+    if (relation) return `quick:${relation}`;
+    return statusId(blog) ? `missing:${statusId(blog)}` : "";
   }
 
   /** Normalize one API item into the only action model consumed by UI/execution. */
@@ -338,17 +344,20 @@
     };
 
     if (quickRepost) {
+      item.actionId = exactId(blog.ori_mid);
       item.isPrivate = false; // visible belongs to the original status, not this repost relation.
       if (!cancelQuickReposts) {
         item.action = "skip";
         item.skipReason = "quickRepostDisabled";
-      } else if (blog.ori_mid != null && String(blog.ori_mid).trim()) {
+      } else if (item.actionId) {
         item.action = "cancelQuickRepost";
-        item.actionId = String(blog.ori_mid);
       } else {
         item.action = "skip";
         item.skipReason = "missingOriMid";
       }
+    } else if (!mid) {
+      item.action = "skip";
+      item.skipReason = "invalidId";
     } else if (item.isPrivate) {
       item.action = "skip";
       item.skipReason = "alreadyPrivate";
@@ -385,17 +394,15 @@
         reject(new DOMException("Aborted", "AbortError"));
         return;
       }
-      const t = setTimeout(resolve, ms);
-      if (signal) {
-        signal.addEventListener(
-          "abort",
-          () => {
-            clearTimeout(t);
-            reject(new DOMException("Aborted", "AbortError"));
-          },
-          { once: true }
-        );
+      function onAbort() {
+        clearTimeout(timer);
+        reject(new DOMException("Aborted", "AbortError"));
       }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
@@ -599,6 +606,13 @@
     };
   }
 
+  function hasPositiveOk(data) {
+    const ok = data?.ok;
+    if (typeof ok !== "number" && typeof ok !== "string") return false;
+    const value = Number(ok);
+    return Number.isFinite(value) && value > 0;
+  }
+
   /** Classify mutation failures so only network/5xx and RISK are retried. */
   function mutationError(name, res, body, opts) {
     const msg = body.message;
@@ -606,9 +620,13 @@
     let code = "BUSINESS";
     if (res.status === 401 || res.status === 403 || ok === -100 || /login|登录/i.test(msg)) code = "AUTH";
     else if (res.status === 414 || res.status === 429 || /频次|频繁|过快|limit|too many/i.test(msg)) code = "RISK";
-    else if (/暂不支持/.test(msg)) code = "PERM";
-    else if (opts && opts.detectNotOwn && /not your own weibo/i.test(msg)) code = "NOT_OWN";
     else if (res.status >= 500) code = "TRANSIENT";
+    else if (opts?.detectNotOwn && /not your own weibo/i.test(msg)) code = "NOT_OWN";
+    // PERM 可触发不可逆删除，只接受已核实的可见范围拒绝响应。
+    else if (
+      name === "modifyVisible" && res.status === 400 && ok === 0 &&
+      typeof body.data.message === "string" && /^此条微博暂不支持变更可见范围。?$/.test(body.data.message.trim())
+    ) code = "PERM";
 
     const statusPart = res.ok ? `ok=${ok ?? "?"}` : `HTTP ${res.status}`;
     const e = new Error(`${name} ${statusPart}${msg ? `: ${msg}` : ""}`);
@@ -660,18 +678,24 @@
   }
 
   // 等待限流期间也可能切换账号。每次写入前按登录态核对预览所属账号。
-  function checkWriteAccount(uid) {
+  function checkWriteTarget(uid, id, waitSignal) {
+    if (waitSignal.aborted) throw new DOMException("Aborted", "AbortError");
     if (!uid || getLoginUid() !== uid) {
       const err = new Error("登录账号已变化或无法确认，请重新预览。");
       err.code = "AUTH";
       throw err;
     }
+    if (!exactId(id)) {
+      const err = new Error("无法确认微博或快转关系 ID，跳过写入。");
+      err.code = "BUSINESS";
+      throw err;
+    }
   }
 
   /** Set one weibo's visibility to "仅自己可见". */
-  async function modifyVisible(mid, signal, uid) {
-    await writeLimiter.acquire(signal); // 写操作独立桶
-    checkWriteAccount(uid);
+  async function modifyVisible(mid, { signal, uid, waitSignal = signal }) {
+    await writeLimiter.acquire(waitSignal);
+    checkWriteTarget(uid, mid, waitSignal);
     const body = new URLSearchParams({ ids: String(mid), visible: "1" });
     const res = await fetch("https://weibo.com/ajax/statuses/modifyVisible", {
       method: "POST",
@@ -683,7 +707,7 @@
     // Always consume the body first: Weibo puts actionable business reasons in
     // JSON even for HTTP 4xx (for example "not your own weibo!").
     const parsed = await readApiBody(res);
-    if (!res.ok || !parsed.data || !(parsed.data.ok > 0)) {
+    if (!res.ok || !hasPositiveOk(parsed.data)) {
       const err = mutationError("modifyVisible", res, parsed, { detectNotOwn: true });
       console.error("[wbl] modifyVisible 失败:", mid, err.message);
       throw err;
@@ -692,9 +716,9 @@
   }
 
   /** Shared transport for both /destroy uses; callers own success semantics. */
-  async function requestDestroy(id, signal, uid) {
-    await writeLimiter.acquire(signal); // 写操作独立桶（普通删除与取消快转共用）
-    checkWriteAccount(uid);
+  async function requestDestroy(id, { signal, uid, waitSignal = signal }) {
+    await writeLimiter.acquire(waitSignal);
+    checkWriteTarget(uid, id, waitSignal);
     const res = await fetch("https://weibo.com/ajax/statuses/destroy", {
       method: "POST",
       headers: apiHeaders(true, "application/json;charset=UTF-8"),
@@ -706,10 +730,10 @@
   }
 
   /** Cancel one quick-repost relation. `oriMid` is the relation id, not original mid. */
-  async function destroyQuickRepost(oriMid, signal, uid) {
-    const { res, parsed } = await requestDestroy(oriMid, signal, uid);
-    if (!res.ok || !parsed.data || !(parsed.data.ok > 0)) {
-      const err = mutationError("destroy quick repost", res, parsed);
+  async function destroyQuickRepost(oriMid, options) {
+    const { res, parsed } = await requestDestroy(oriMid, options);
+    if (!res.ok || !hasPositiveOk(parsed.data)) {
+      const err = mutationError("destroy quick repost", res, parsed, { detectNotOwn: true });
       console.error("[wbl] 取消快转失败:", oriMid, err.message);
       throw err;
     }
@@ -727,16 +751,22 @@
    *   Body: {"id":"<idstr>"}   ⚠️ id (= idstr), NOT mid; JSON ONLY —
    *   form-encoded bodies are rejected by the gateway with a plain HTML 400.
    *   Success: HTTP 200 + the deleted status object (the `ok` field may be
-   *   absent entirely — 2xx without a business error means success).
+   *   absent entirely — verify the returned status ID in that case).
    *   Not found: {"ok":0,"message":"该微博不存在","error_code":20101}.
    */
-  async function destroyStatus(id, signal, uid) {
-    const { res, parsed } = await requestDestroy(id, signal, uid);
-    if (!res.ok || (parsed.data && parsed.data.ok != null && !(parsed.data.ok > 0))) {
+  async function destroyStatus(id, options) {
+    const { res, parsed } = await requestDestroy(id, options);
+    const data = parsed.data;
+    const returnedId = data?.idstr ?? data?.id;
+    const matches = exactId(returnedId) === String(id);
+    const confirmed = data?.ok === undefined
+      ? matches && !data.message && !data.msg
+      : hasPositiveOk(data) && (returnedId == null || matches);
+    if (!res.ok || !confirmed || data?.error || data?.error_code) {
       const err = mutationError("destroy status", res, parsed);
-      // 删除兜底的普通失败沿用上游策略：作为可恢复 API 错误指数退避；
-      // AUTH 与 RISK 仍保持各自的终止/长暂停分支。
-      if (err.code === "BUSINESS") err.code = "API";
+      if (res.ok && err.code === "BUSINESS" && data?.ok == null) {
+        err.message = "无法确认删除结果，请核对微博后重新预览。";
+      }
       console.error("[wbl] destroy 删除失败:", id, err.message);
       throw err;
     }
@@ -809,6 +839,7 @@
   function byMidRange(blogs, { startMid, endMid }) {
     return blogs.filter((b) => {
       const m = statusId(b);
+      if (!m) return false;
       if (startMid && cmpMid(m, startMid) < 0) return false;
       if (endMid && cmpMid(m, endMid) > 0) return false;
       return true;
@@ -879,6 +910,39 @@
   // API executor (single source of truth for preview + run)
   // ===========================================================================
 
+  // 预览时只统计新增条目。执行时仅在目标完成或转为跳过时扣减。
+  function recordPreview(stats, item, onLog, dryRun) {
+    stats.hits.push(item);
+    const { mid, date: day } = item;
+    if (item.action === "skip") {
+      stats.skipped++;
+      if (item.skipReason === "alreadyPrivate") {
+        stats.privateSkipped++;
+        if (stats.privateSkipped <= 3 || stats.privateSkipped % 50 === 0) {
+          onLog(`跳过已锁定 ${stats.privateSkipped} 条（最近 [${mid}] ${day}）`, "muted");
+        }
+      } else if (item.skipReason === "quickRepostDisabled") {
+        onLog(`跳过快转 [${mid}] ${day}（未启用“同时取消快转”）`, "muted");
+      } else if (item.skipReason === "missingOriMid") {
+        onLog(`跳过快转 [${mid}] ${day}（缺少有效的 ori_mid，无法安全取消）`, "warn");
+      } else {
+        onLog(`跳过 ${day} 的微博（ID 缺失、无效或超出安全整数范围）`, "warn");
+      }
+    } else if (item.action === "cancelQuickRepost") {
+      stats.pendingCancels++;
+      if (dryRun) onLog(`待取消快转 [${mid}] ${day} ${item.text.slice(0, 20)}`, "warn");
+    } else {
+      stats.pendingLocks++;
+      if (dryRun) onLog(`待锁 [${mid}] ${day} (${item.visible}) ${item.text.slice(0, 20)}`, "hit");
+    }
+  }
+
+  function updatePending(stats, item, action) {
+    if (!item.completed && item.action !== "skip") return;
+    if (action === "cancelQuickRepost") stats.pendingCancels--;
+    else stats.pendingLocks--;
+  }
+
   function markIncomplete(stats, page, reason) {
     stats.incomplete = true;
     stats.resumeMpage = page;
@@ -932,11 +996,13 @@
       deleted: 0,
       scanned: 0,
       hits: [],
+      pendingLocks: 0,
+      pendingCancels: 0,
+      privateSkipped: 0,
       incomplete: false,
       incompleteReason: "",
       resumeMpage: null,
     };
-    let privateSkipped = 0;
     const seenMids = new Set();
     let page = 1;
     let sinceId = null;
@@ -963,8 +1029,8 @@
       for (const blog of list) {
         if (filterCfg.type === "recent" && stats.hits.length >= filterCfg.n) break;
         const key = previewKey(blog, uid);
-        if (seenMids.has(key)) continue;
-        seenMids.add(key);
+        if (key && seenMids.has(key)) continue;
+        if (key) seenMids.add(key);
         if (!matched.has(blog)) {
           stats.scanned++;
           continue;
@@ -973,52 +1039,21 @@
         if (signal.aborted) throw new DOMException("Aborted", "AbortError");
         stats.scanned++;
         const preview = makePreviewItem(blog, uid, Boolean(filterCfg.cancelQuickReposts));
-        const { mid, date: day } = preview;
-        stats.hits.push(preview);
-
-        if (preview.skipReason === "alreadyPrivate") {
-          stats.skipped++;
-          privateSkipped++;
-          // 已锁定的不刷屏：前 3 条 + 每 50 条打一次进度
-          if (privateSkipped <= 3 || privateSkipped % 50 === 0) {
-            onLog(`跳过已锁定 ${privateSkipped} 条（最近 [${mid}] ${day}）`, "muted");
-          }
+        recordPreview(stats, preview, onLog, dryRun);
+        if (dryRun || preview.action === "skip") {
           onProgress({ ...stats });
           continue;
         }
 
-        if (preview.skipReason === "quickRepostDisabled") {
-          stats.skipped++;
-          onLog(`跳过快转 [${mid}] ${day}（未启用“同时取消快转”）`, "muted");
-          onProgress({ ...stats });
-          continue;
-        }
-
-        if (preview.skipReason === "missingOriMid") {
-          stats.skipped++;
-          onLog(`跳过快转 [${mid}] ${day}（缺少 ori_mid，无法安全取消）`, "warn");
-          onProgress({ ...stats });
-          continue;
-        }
-
-        if (dryRun) {
-          if (preview.action === "cancelQuickRepost") {
-            onLog(`待取消快转 [${mid}] ${day} ${(blog.text_raw || "").slice(0, 20)}`, "warn");
-          } else {
-            onLog(`待锁 [${mid}] ${day} (${visibleText(blog)}) ${(blog.text_raw || "").slice(0, 20)}`, "hit");
-          }
-          onProgress({ ...stats });
-          continue;
-        }
-
+        const { mid, date: day, action } = preview;
         // Real execution with retry + backoff
         let done = false;
         for (let attempt = 1; attempt <= CONFIG.MAX_RETRY; attempt++) {
           if (signal.aborted) throw new DOMException("Aborted", "AbortError");
           try {
             onLog(`处理中 [${mid}] 尝试 ${attempt}/${CONFIG.MAX_RETRY}`, "info");
-            if (preview.action === "cancelQuickRepost") await destroyQuickRepost(preview.actionId, signal, uid);
-            else await modifyVisible(preview.actionId, signal, uid);
+            if (preview.action === "cancelQuickRepost") await destroyQuickRepost(preview.actionId, opts);
+            else await modifyVisible(preview.actionId, opts);
             stats.success++;
             preview.completed = true;
             if (preview.action === "cancelQuickRepost") {
@@ -1067,16 +1102,13 @@
             // PERM：服务端永久拒绝（该微博类型不支持变更可见范围），重试必然失败。
             // 删除兜底（面板显式勾选，不可逆）：改调 destroy 直接删除。
             if (err.code === "PERM") {
-              if (deletePerm) {
+              if (deletePerm && action === "lock") {
                 try {
                   onLog(`🗑 不支持变更，改删除 [${mid}] ...`, "warn");
-                  await destroyStatus(mid, signal, uid);
+                  await destroyStatus(mid, opts);
                   stats.deleted++;
-                  const h = stats.hits.find((x) => x.mid === mid);
-                  if (h) {
-                    h.isPrivate = true;
-                    h.completed = true;
-                  }
+                  preview.isPrivate = true;
+                  preview.completed = true;
                   onLog(`🗑 已删除 [${mid}] ${day}（不支持变更可见范围，不可恢复）`, "success");
                   done = true;
                 } catch (dErr) {
@@ -1098,6 +1130,7 @@
           }
         }
         if (!done) stats.failed++;
+        updatePending(stats, preview, action);
 
         onProgress({ ...stats });
         // Human-like jitter on top of the window limiter, so request gaps
@@ -1114,7 +1147,10 @@
       }
 
       sinceId = pageData.since_id;
-      if (!sinceId) {
+      if (typeof sinceId === "number" && !Number.isSafeInteger(sinceId)) {
+        // 不传已被舍入的游标，下一页沿用补扫的 page 翻页方式。
+        sinceId = null;
+      } else if (!sinceId) {
         onLog(`无 since_id，结束扫描。`, "info");
         break;
       }
@@ -1184,11 +1220,13 @@
       deleted: 0,
       scanned: 0,
       hits: [],
+      pendingLocks: 0,
+      pendingCancels: 0,
+      privateSkipped: 0,
       incomplete: false,
       incompleteReason: "",
       resumeMpage: null,
     };
-    let privateSkipped = 0;
     const seenMids = new Set();
     let curEnd = endtime;
     let windowNo = 0;
@@ -1206,32 +1244,13 @@
       if (epoch == null || (starttime != null && epoch < starttime)) return false;
       if (opts.endExclusive ? epoch >= endtime : epoch > endtime) return false;
       const key = previewKey(blog, uid);
-      if (seenMids.has(key)) return false;
-      seenMids.add(key);
+      if (key && seenMids.has(key)) return false;
+      if (key) seenMids.add(key);
       stats.scanned++;
       const preview = makePreviewItem(blog, uid, Boolean(cancelQuickReposts));
-      const { mid, date: day } = preview;
-      stats.hits.push(preview);
-
-      if (preview.skipReason === "alreadyPrivate") {
-        stats.skipped++;
-        privateSkipped++;
-        if (privateSkipped <= 3 || privateSkipped % 50 === 0) {
-          onLog(`跳过已锁定 ${privateSkipped} 条（最近 [${mid}] ${day}）`, "muted");
-        }
-      } else if (preview.skipReason === "quickRepostDisabled") {
-        stats.skipped++;
-        onLog(`跳过快转 [${mid}] ${day}（未启用“同时取消快转”）`, "muted");
-      } else if (preview.skipReason === "missingOriMid") {
-        stats.skipped++;
-        onLog(`跳过快转 [${mid}] ${day}（缺少 ori_mid，无法安全取消）`, "warn");
-      } else if (preview.action === "cancelQuickRepost") {
-        onLog(`待取消快转 [${mid}] ${day} ${(blog.text_raw || "").slice(0, 20)}`, "warn");
-      } else {
-        onLog(`待锁 [${mid}] ${day} (${visibleText(blog)}) ${(blog.text_raw || "").slice(0, 20)}`, "hit");
-      }
+      recordPreview(stats, preview, onLog, true);
       onProgress({ ...stats });
-      return true;
+      return Boolean(key);
     }
 
     onLog(
@@ -1418,10 +1437,9 @@
       onLog(`searchProfile 已达到 ${CONFIG.MAX_PAGES_FALLBACK} 页安全上限，转入兜底扫描。`, "warn");
     }
 
-    // 搜索索引可能漏掉深历史。正常时按每页约 20 条估算起点，向前多扫 30 页。
-    // 搜索请求失败时从第一页补扫，避免跳过失败波次中的微博。
-    onLog("切换 mymblog 时间线补扫，已命中的微博会自动去重。", "info");
-    let mpage = searchFailed ? 1 : Math.max(1, Math.floor(stats.scanned / CONFIG.PAGE_SIZE) - 30);
+    // 搜索结果无法证明时间线前几页没有缺口。逐页补扫，由 seenMids 排除重复。
+    onLog("从时间线第 1 页开始补扫，已命中的微博会自动去重。", "info");
+    let mpage = 1;
     for (; mpage <= CONFIG.MAX_PAGES_FALLBACK; mpage++) {
       const mData = await readTimelinePage({ uid, page: mpage }, opts, stats);
       if (!mData) break;
@@ -1531,6 +1549,8 @@
       else if (isPreviewCancelable(item)) toCancel.push(item);
       else stats.skipped++;
     }
+    stats.pendingLocks = toLock.length;
+    stats.pendingCancels = toCancel.length;
     onLog(
       `— 执行开始（真实修改，并发完成顺序可能不同），待锁 ${toLock.length} 条，待取消快转 ${toCancel.length} 条` +
         (stats.skipped ? `，自动跳过 ${stats.skipped} 条` : "") +
@@ -1539,21 +1559,38 @@
     );
     onProgress({ ...stats });
 
+    // 手动停止同时中止 fetch 和等待。鉴权失败只取消派发及退避，已发送的写入仍需收尾。
+    const dispatch = new AbortController();
+    const waitSignal = dispatch.signal;
+    const writeOptions = { signal, uid, waitSignal };
+    const stopDispatch = () => dispatch.abort();
+    if (signal.aborted) stopDispatch();
+    else signal.addEventListener("abort", stopDispatch, { once: true });
+    let authError = null;
+    function stopOnAuth(err) {
+      if (!authError) {
+        authError = err;
+        stopDispatch();
+        onLog(`鉴权失败，终止: ${err.message}`, "error");
+      }
+      throw authError;
+    }
+
     async function executeOne(item, action) {
-      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      if (waitSignal.aborted) throw new DOMException("Aborted", "AbortError");
       await yieldToRender();
       const mid = String(item.mid);
-      const actionId = String(item.actionId || item.mid);
+      const actionId = action === "lock" ? item.mid : item.actionId;
       const day = item.date || "";
       const verb = action === "lock" ? "锁定" : "取消快转";
       let outcome = "failed";
 
       for (let attempt = 1; attempt <= CONFIG.MAX_RETRY; attempt++) {
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        if (waitSignal.aborted) throw new DOMException("Aborted", "AbortError");
         try {
           onLog(`${verb}处理中 [${mid}] 尝试 ${attempt}/${CONFIG.MAX_RETRY}`, "info");
-          if (action === "lock") await modifyVisible(actionId, signal, uid);
-          else await destroyQuickRepost(actionId, signal, uid);
+          if (action === "lock") await modifyVisible(actionId, writeOptions);
+          else await destroyQuickRepost(actionId, writeOptions);
 
           stats.success++;
           item.completed = true;
@@ -1569,24 +1606,22 @@
           break;
         } catch (err) {
           if (err.name === "AbortError") throw err;
-          if (err.code === "AUTH") {
-            onLog(`鉴权失败，终止: ${err.message}`, "error");
-            throw err;
-          }
+          if (err.code === "AUTH") stopOnAuth(err);
           if (err.code === "NOT_OWN") {
             item.action = "skip";
             item.skipReason = "notOwn";
             stats.skipped++;
-            onLog(`跳过 [${mid}]：非本人微博，不支持修改可见性`, "muted");
+            onLog(`跳过${verb} [${mid}]：非本人微博`, "muted");
             outcome = "skipped";
             break;
           }
           if (err.code === "PERM") {
             if (deletePerm && action === "lock") {
               for (let deleteAttempt = 1; deleteAttempt <= CONFIG.MAX_RETRY; deleteAttempt++) {
+                if (waitSignal.aborted) throw new DOMException("Aborted", "AbortError");
                 try {
                   onLog(`🗑 不支持变更，改删除 [${mid}] 尝试 ${deleteAttempt}/${CONFIG.MAX_RETRY} ...`, "warn");
-                  await destroyStatus(actionId, signal, uid);
+                  await destroyStatus(actionId, writeOptions);
                   stats.deleted++;
                   item.isPrivate = true;
                   item.completed = true;
@@ -1595,9 +1630,12 @@
                   break;
                 } catch (dErr) {
                   if (dErr.name === "AbortError") throw dErr;
-                  if (dErr.code === "AUTH") {
-                    onLog(`鉴权失败，终止: ${dErr.message}`, "error");
-                    throw dErr;
+                  if (dErr.code === "AUTH") stopOnAuth(dErr);
+                  if (dErr.code === "BUSINESS") {
+                    item.action = "skip";
+                    item.skipReason = "deleteRejected";
+                    onLog(`✗ 删除失败 [${mid}]: ${dErr.message}（不重试）`, "error");
+                    break;
                   }
                   if (deleteAttempt >= CONFIG.MAX_RETRY) {
                     onLog(`✗ 删除失败 [${mid}]: ${dErr.message}（已达最大重试）`, "error");
@@ -1608,12 +1646,12 @@
                       `删除限流 [${mid}]，暂停 ${CONFIG.RATE_LIMITED_WAIT_MS / 1000}s 后重试（${deleteAttempt}/${CONFIG.MAX_RETRY}）`,
                       "warn"
                     );
-                    await sleep(CONFIG.RATE_LIMITED_WAIT_MS, signal);
+                    await sleep(CONFIG.RATE_LIMITED_WAIT_MS, waitSignal);
                     continue;
                   }
                   const deleteWait = CONFIG.RETRY_BASE_WAIT_MS * Math.pow(2, deleteAttempt - 1);
                   onLog(`删除重试 [${mid}] ${dErr.message}，${deleteWait / 1000}s 后重试`, "warn");
-                  await sleep(deleteWait, signal);
+                  await sleep(deleteWait, waitSignal);
                 }
               }
             } else {
@@ -1638,7 +1676,7 @@
               `限流 [${mid}]，暂停 ${CONFIG.RATE_LIMITED_WAIT_MS / 1000}s 后重试（${attempt}/${CONFIG.MAX_RETRY}）`,
               "warn"
             );
-            await sleep(CONFIG.RATE_LIMITED_WAIT_MS, signal);
+            await sleep(CONFIG.RATE_LIMITED_WAIT_MS, waitSignal);
             continue;
           }
           if (attempt >= CONFIG.MAX_RETRY) {
@@ -1647,19 +1685,27 @@
           }
           const wait = CONFIG.RETRY_BASE_WAIT_MS * Math.pow(2, attempt - 1);
           onLog(`重试${verb} [${mid}] ${err.message}，${wait / 1000}s 后重试`, "warn");
-          await sleep(wait, signal);
+          await sleep(wait, waitSignal);
         }
       }
       if (outcome === "failed") stats.failed++;
+      updatePending(stats, item, action);
 
       onProgress({ ...stats });
-      await sleep(randomDelayMs(1.0), signal);
+      await sleep(randomDelayMs(1.0), waitSignal);
     }
 
-    await runWorkerPool(toLock, concurrency, signal, (item) => executeOne(item, "lock"));
-    await runWorkerPool(toCancel, concurrency, signal, (item) =>
-      executeOne(item, "cancelQuickRepost")
-    );
+    try {
+      await runWorkerPool(toLock, concurrency, waitSignal, (item) => executeOne(item, "lock"));
+      await runWorkerPool(toCancel, concurrency, waitSignal, (item) =>
+        executeOne(item, "cancelQuickRepost")
+      );
+    } catch (err) {
+      // 其他 worker 可能先从等待中收到 AbortError，保留最初的鉴权错误。
+      throw authError || err;
+    } finally {
+      signal.removeEventListener("abort", stopDispatch);
+    }
 
     onLog(
       `完成 — 锁定成功 ${stats.lockedSuccess} · 取消成功 ${stats.cancelledSuccess} · 已删 ${stats.deleted} · 跳过 ${stats.skipped} · 失败 ${stats.failed}`,
@@ -1850,10 +1896,8 @@
       els.counts.skipped.textContent = stats.skipped;
       els.counts.failed.textContent = stats.failed;
       els.counts.scanned.textContent = stats.scanned;
-      // 「待锁」只计可执行项；已锁定与快转等不可修改项只进「跳过」。
-      const lockable = countLockable(stats.hits);
-      els.counts.hits.textContent = lockable;
-      els.counts.cancel.textContent = countCancelable(stats.hits);
+      els.counts.hits.textContent = stats.pendingLocks ?? 0;
+      els.counts.cancel.textContent = stats.pendingCancels ?? 0;
     }
 
     function setMode(mode) {
@@ -1907,8 +1951,7 @@
       const { hits } = stats;
       const incomplete = stopped || stats.incomplete;
       state.lastPreview = { uid, hits, filterCfg: cfg, at: Date.now(), incomplete };
-      const lockable = countLockable(hits);
-      const cancelable = countCancelable(hits);
+      const { pendingLocks: lockable, pendingCancels: cancelable } = stats;
       let status = "预览完成";
       if (stopped) status = "预览已停止，已保留部分预览";
       else if (stats.incomplete) status = `${stats.incompleteReason}，已保留部分预览`;
@@ -2032,9 +2075,10 @@
           `1. 将锁定 ${toLock} 条微博（设为「仅自己可见」，可恢复）；\n` +
           `2. 将取消快转 ${toCancel} 条（移除转发关系）；\n` +
           `3. 跳过 ${skipped} 条。\n` +
-          (deletePerm ? `\n⚠ 已开启删除兜底：无法改为仅自己可见的微博将被【直接删除，不可恢复】\n` : "") +
+          (deletePerm ? `\n⚠ 已开启删除兜底：微博明确拒绝变更可见范围时将【直接删除，不可恢复】\n` : "") +
           (toCancel > 0 ? `\n停止操作不会回滚已经取消的快转。\n` : "") +
-          (ageMin > 0 ? `（依据 ${ageMin} 分钟前的预览数据，如期间手动改动过，请取消并重新预览）\n` : "") +
+          (ageMin > 0 ? `预览时间为 ${ageMin} 分钟前。\n` : "") +
+          "执行时直接使用预览清单。若已手动修改微博，请取消并重新预览。\n" +
           `\n确认执行？`
       );
       if (!ok) {
@@ -2197,7 +2241,7 @@
     return `
     <div class="wbl-panel">
       <div class="wbl-header" id="wbl-header">
-        <span class="wbl-title">微博批量锁 <small>v0.8.8</small></span>
+        <span class="wbl-title">微博批量锁 <small>v0.8.9</small></span>
         <button class="wbl-min" id="wbl-min" title="收起/展开">—</button>
       </div>
       <div class="wbl-body" id="wbl-body">
@@ -2260,7 +2304,7 @@
             <input type="number" id="wbl-rate-timeline" value="8" min="1" max="15" step="1" style="width:50px;display:inline-block;vertical-align:middle">
             <span>次</span>
           </div>
-          <div class="wbl-hint">搜索桶用于 searchProfile 页波次；时间线桶用于 mymblog（最近 N / mid 范围 / 补扫，深页自动加压）。写桶固定 10/10s 不暴露。搜索默认 15 仅 Python 参考版实测，Tampermonkey 待验证；mymblog 命中风控渐进退避 30s→60s→120s。</div>
+          <div class="wbl-hint">搜索桶用于 searchProfile 页波次；时间线桶用于 mymblog（最近 N / mid 范围 / 补扫，深页自动加压）。写桶固定 10/10s 不暴露。搜索默认 15 仅 Python 参考版实测，Tampermonkey 待验证；mymblog 命中风控后逐次延长等待时间。</div>
         </div>
 
         <div class="wbl-section">
